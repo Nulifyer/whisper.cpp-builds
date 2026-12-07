@@ -1,0 +1,116 @@
+name: Release
+on:
+  schedule:
+    - cron: '43 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: whisper.cpp release tag to build (default the latest release)
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: release
+env:
+  UPSTREAM: ggml-org/whisper.cpp
+  ROCM_VERSION: 10.2.0
+  ROCM_TARBALLS: https://stable.repo.amd.com/rocm/core/tarball
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      build: ${{ steps.tag.outputs.build }}
+    steps:
+      - name: Resolve the release
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag=${TAG:-$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)}
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "$tag is already released."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - kind: cpu
+          - kind: vulkan
+          - { kind: rocm, target: gfx110X, tarball: gfx110X-all }
+          - { kind: rocm, target: gfx1150, tarball: gfx1150 }
+          - { kind: rocm, target: gfx1151, tarball: gfx1151 }
+          - { kind: rocm, target: gfx120X, tarball: gfx120X-all }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        if: matrix.kind == 'rocm'
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/dotnet \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install build tools
+        run: |
+          packages="build-essential cmake ninja-build patchelf file git"
+          [ "${{ matrix.kind }}" = vulkan ] && packages="$packages libvulkan-dev glslc spirv-headers"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq $packages
+      - name: Install ROCm ${{ env.ROCM_VERSION }}
+        if: matrix.kind == 'rocm'
+        run: |
+          sudo mkdir -p /opt/rocm
+          curl --fail --location --retry 3 \
+            "$ROCM_TARBALLS/therock-dist-linux-${{ matrix.tarball }}-$ROCM_VERSION.tar.gz" \
+            | sudo tar -xzf - -C /opt/rocm
+          echo "ROCM_PATH=/opt/rocm" >> "$GITHUB_ENV"
+          echo "HIP_PATH=/opt/rocm" >> "$GITHUB_ENV"
+          echo "HIP_PLATFORM=amd" >> "$GITHUB_ENV"
+          echo "/opt/rocm/bin:/opt/rocm/llvm/bin" >> "$GITHUB_PATH"
+      - name: Fetch whisper.cpp ${{ needs.resolve.outputs.tag }}
+        run: |
+          git -c advice.detachedHead=false clone --quiet --depth 1 \
+            --branch "${{ needs.resolve.outputs.tag }}" "https://github.com/$UPSTREAM" src
+      - name: Build
+        run: scripts/build-linux.sh "${{ matrix.kind }}" "${{ needs.resolve.outputs.tag }}" src ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.target || 'x86_64' }}
+          path: whisper-*.tar.gz
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          cd assets
+          sha256sum whisper-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          notes=$(printf '%s\n\n%s\n\n%s\n' \
+            "[whisper.cpp $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG), built unchanged for Linux x86-64: CPU, Vulkan, and ROCm $ROCM_VERSION for gfx110X, gfx1150, gfx1151 and gfx120X." \
+            "Backends load at runtime and the CPU backend picks the best variant for the processor. ROCm builds bundle the ROCm libraries they use." \
+            "Juiced installs and updates whisper.cpp from these releases.")
+          gh release create "$TAG" whisper-*.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "whisper.cpp $TAG" --notes "$notes"
